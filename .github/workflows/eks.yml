@@ -103,7 +103,8 @@ jobs:
       id-token: write
     outputs:
       target: ${{ steps.plan.outputs.target }}
-      artifact: ${{ steps.save.outputs.artifact-id }}
+      plan_key: ${{ steps.save.outputs.key }}
+      checksum: ${{ steps.save.outputs.checksum }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/terraform
@@ -125,17 +126,17 @@ jobs:
             esac
           fi
           echo "target=$target" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - name: Save private plan
         id: save
         if: steps.plan.outputs.target != 'staging'
-        with:
-          name: plan-${{ github.run_attempt }}
-          retention-days: 1
-          include-hidden-files: true
-          path: |
-            .terraform.lock.hcl
-            pathnex.tfplan
-            pathnex-destroy-cluster
+        run: |
+          key="pathnex/github/plans/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT.tar.gz"
+          files=(pathnex.tfplan .terraform.lock.hcl)
+          if [[ -f pathnex-destroy-cluster ]]; then files+=(pathnex-destroy-cluster); fi
+          tar -czf plan.tar.gz "${files[@]}"
+          aws s3 cp plan.tar.gz "s3://$TF_STATE_BUCKET/$key" --only-show-errors
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "checksum=$(sha256sum plan.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   execute:
     needs: [test, plan, build]
@@ -149,12 +150,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        if: needs.plan.outputs.target != 'staging'
-        with:
-          artifact-ids: ${{ needs.plan.outputs.artifact }}
-          merge-multiple: true
       - uses: ./.github/actions/terraform
+        with:
+          plan_key: ${{ needs.plan.outputs.plan_key }}
+          checksum: ${{ needs.plan.outputs.checksum }}
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3

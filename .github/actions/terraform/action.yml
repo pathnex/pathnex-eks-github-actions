@@ -1,5 +1,12 @@
 name: Initialize staging
 description: Authenticate with AWS and initialize the S3 backend
+inputs:
+  plan_key:
+    description: Private S3 plan archive key
+    required: false
+  checksum:
+    description: Expected SHA-256 from this workflow run
+    required: false
 runs:
   using: composite
   steps:
@@ -7,6 +14,16 @@ runs:
       with:
         role-to-assume: ${{ env.AWS_ROLE_ARN }}
         aws-region: ${{ env.AWS_REGION }}
+    - name: Verify and restore the reviewed plan before initialization
+      if: inputs.plan_key != ''
+      shell: bash
+      env:
+        KEY: ${{ inputs.plan_key }}
+        CHECKSUM: ${{ inputs.checksum }}
+      run: |
+        aws s3 cp "s3://$TF_STATE_BUCKET/$KEY" plan.tar.gz --only-show-errors
+        echo "$CHECKSUM  plan.tar.gz" | sha256sum --check -
+        tar -xzf plan.tar.gz
     - uses: hashicorp/setup-terraform@v3
       with:
         terraform_version: 1.13.5

@@ -4,10 +4,10 @@ This lab runs the Python API, Prometheus and Grafana on EKS in ap-south-1. AWS c
 
 ## Before enabling deployments
 
-1. Use a private GitHub repository. Anyone with artifact access can download saved Terraform plans, which may contain sensitive data. Plans expire after one day.
+1. Students can fork this public lab. Use your own AWS account, bucket, role, environments and secrets. Public workflow logs include Terraform output. Keep sensitive values out of logs. Grant the workflow s3:GetObject and s3:PutObject under pathnex/github/plans/ in the private state bucket. Without an optional lifecycle rule, archives and older versions remain until manually removed. Limit any cleanup to that prefix only.
 2. Protect `main`. Create GitHub environments `staging`, `apply` and `destroy`, restrict all three to main, and require reviewers on **apply** and **destroy**. Without these rules the workflow can apply changes without pausing. Confirm your GitHub plan supports these rules before enabling AWS access.
 3. Provide a default VPC with available subnets in at least two availability zones and a private versioned S3 bucket. State uses `pathnex/github/staging/terraform.tfstate` with S3 locking.
-4. Configure AWS IAM OIDC for `https://token.actions.githubusercontent.com` with audience `sts.amazonaws.com`. For standard GitHub subject claims, restrict the role to these exact subjects, replacing OWNER and REPO with your repository identifiers.
+4. Configure AWS IAM OIDC for `https://token.actions.githubusercontent.com` with audience `sts.amazonaws.com`. For new repositories replace OWNER/REPO below with OWNER@OWNER_ID/REPO@REPO_ID using the numeric IDs from the GitHub repository API. For legacy claims use OWNER/REPO. In either case, restrict the role to these exact subjects, replacing OWNER and REPO with your repository identifiers.
 
 ```text
 repo:OWNER/REPO:ref:refs/heads/main
