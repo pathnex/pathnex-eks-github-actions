@@ -1,0 +1,18 @@
+name: Initialize staging
+description: Authenticate with AWS and initialize the S3 backend
+runs:
+  using: composite
+  steps:
+    - uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ env.AWS_ROLE_ARN }}
+        aws-region: ${{ env.AWS_REGION }}
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.13.5
+        terraform_wrapper: false
+    - shell: bash
+      run: |
+        terraform init -backend-config="bucket=${TF_STATE_BUCKET:?}" \
+          -backend-config="region=${TF_STATE_REGION:-$AWS_REGION}" \
+          -backend-config="key=pathnex/github/staging/terraform.tfstate"

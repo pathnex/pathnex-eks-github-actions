@@ -1,0 +1,14 @@
+.terraform.lock.hcl
+.terraform
+
+__pycache__/
+.kubeconfig
+
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+*.tfplan
+
+.DS_Store
+pathnex-destroy-cluster

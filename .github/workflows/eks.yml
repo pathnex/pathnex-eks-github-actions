@@ -1,0 +1,190 @@
+name: Pathnex EKS
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [identity, deploy, destroy]
+        required: true
+      confirmation:
+        description: Type pathnex-github-staging to destroy
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: pathnex-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  EKS_CLUSTER_NAME: pathnex-github-staging
+  PATHNEX_NAMESPACE: pathnex
+  PATHNEX_MONITORING_NAMESPACE: pathnex-monitoring
+  PATHNEX_GRAFANA_NODE_PORT: '30080'
+  PATHNEX_APP_NODE_PORT: '30081'
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    outputs:
+      operation: ${{ steps.route.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s pathnex -v
+      - run: helm lint deploy/pathnex
+      - id: route
+        if: github.ref == 'refs/heads/main' && github.ref_protected && github.event_name != 'pull_request'
+        env:
+          OP: ${{ inputs.operation || 'deploy' }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: |
+          if [[ "$OP" == destroy && "$CONFIRM" != "$EKS_CLUSTER_NAME" ]]; then
+            echo "Cluster confirmation required" >&2
+            exit 1
+          fi
+          echo "operation=$OP" >> "$GITHUB_OUTPUT"
+
+  identity:
+    needs: test
+    if: needs.test.outputs.operation == 'identity'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: aws sts get-caller-identity
+
+  build:
+    needs: test
+    if: needs.test.outputs.operation == 'deploy'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/pathnex" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        id: push
+        with:
+          context: pathnex
+          push: true
+          tags: ${{ steps.name.outputs.image }}:${{ github.sha }}
+
+  plan:
+    needs: test
+    if: needs.test.outputs.operation == 'deploy' || needs.test.outputs.operation == 'destroy'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
+      artifact: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/terraform
+      - run: terraform validate
+      - id: plan
+        env:
+          OP: ${{ needs.test.outputs.operation }}
+        run: |
+          if [[ "$OP" == destroy ]]; then
+            sh ci/destroy-plan.sh
+            target=destroy
+          else
+            result=0
+            terraform plan -lock-timeout=5m -detailed-exitcode -out=pathnex.tfplan || result=$?
+            case "$result" in
+              0) target=staging ;;
+              2) target=apply ;;
+              *) exit "$result" ;;
+            esac
+          fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: save
+        if: steps.plan.outputs.target != 'staging'
+        with:
+          name: plan-${{ github.run_attempt }}
+          retention-days: 1
+          include-hidden-files: true
+          path: |
+            .terraform.lock.hcl
+            pathnex.tfplan
+            pathnex-destroy-cluster
+
+  execute:
+    needs: [test, plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.test.outputs.operation == 'destroy')
+    environment: ${{ needs.plan.outputs.target }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.target != 'staging'
+        with:
+          artifact-ids: ${{ needs.plan.outputs.artifact }}
+          merge-multiple: true
+      - uses: ./.github/actions/terraform
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - name: Prepare teardown
+        if: needs.plan.outputs.target == 'destroy'
+        run: |
+          test -f pathnex-destroy-cluster
+          if [[ -s pathnex-destroy-cluster ]]; then
+            test "$(cat pathnex-destroy-cluster)" = "$EKS_CLUSTER_NAME"
+            sh ci/pathnex-prepare-destroy.sh
+          fi
+      - name: Check GHCR configuration
+        if: needs.test.outputs.operation == 'deploy'
+        env:
+          USERNAME: ${{ secrets.PATHNEX_REGISTRY_USER }}
+          TOKEN: ${{ secrets.PATHNEX_REGISTRY_TOKEN }}
+        run: |
+          test -n "$USERNAME" && test -n "$TOKEN" || exit 1
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+      - if: needs.plan.outputs.target != 'staging'
+        run: terraform apply -lock-timeout=5m pathnex.tfplan
+      - name: Deploy app and monitoring
+        if: needs.test.outputs.operation == 'deploy'
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          IMAGE: ${{ needs.build.outputs.image }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+          PATHNEX_REGISTRY_USER: ${{ secrets.PATHNEX_REGISTRY_USER }}
+          PATHNEX_REGISTRY_TOKEN: ${{ secrets.PATHNEX_REGISTRY_TOKEN }}
+          PATHNEX_APP_SOURCE_CIDR: ${{ vars.PATHNEX_APP_SOURCE_CIDR }}
+          PATHNEX_GRAFANA_SOURCE_CIDR: ${{ vars.PATHNEX_GRAFANA_SOURCE_CIDR }}
+        run: bash ci/deploy.sh
